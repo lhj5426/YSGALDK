@@ -1,0 +1,8 @@
+# 唯一第三方依赖：frida（「声卡设置 → 启动前 HOOK 指定声卡」用，可选）
+# 不勾选该功能可不装；要装就运行：pip install -r requirements.txt（或 pip install frida）
+frida>=17.0.0
+
+# 运行环境：Windows 10 1803+、Python 3.x（需带 tkinter，实测 3.13.14）
+# 标准库：tkinter、ctypes、winreg、subprocess、threading、json、os、shutil、
+#         base64、struct、zlib、hashlib、math、re、uuid、traceback
+# 系统 DLL：user32、gdi32、shell32、combase、dwmapi
