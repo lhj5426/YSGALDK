@@ -764,7 +764,7 @@ class MultiOpenApp:
         self._route_audio_now(inst, pid, entry["device"], entry.get("name", ""))
 
     def _route_audio_now(self, inst, pid, device, dev_name):
-        """把运行中的实例输出切到 device（游戏启动慢，最长等 90 秒）。"""
+        """启动后读秒等待，然后切一次声卡，结束。"""
         def work():
             try:
                 router = audio.AudioRouter()
@@ -772,17 +772,37 @@ class MultiOpenApp:
                 self._set_hint("声音路由失败，请手动设置")
                 self._log(f"  声卡路由不可用：{exc}")
                 return
+
+            def alive():
+                cur = self.procs.get(inst["id"])
+                return cur is not None and cur.pid == pid and cur.poll() is None
+
+            # 启动后固定等 5 秒再切（这时游戏通常还没出声），日志读秒
+            self._log("  启动后等待 5 秒再切换声卡")
+            for i in range(5, 0, -1):
+                self._log(f"  {i} 秒")
+                time.sleep(1.0)
+                if not alive():
+                    return
+            self._log(f"  准备切换声卡 → {dev_name}")
+            # 游戏音频还没初始化时系统会返回 E_INVALIDARG（无害），重试到成功为止；
+            # 成功一次立即结束，绝不在会话已建立后反复切。
             last = None
-            for _ in range(180):        # 90 秒，慢启动游戏够用
+            deadline = time.time() + zui_chang_deng_dai_miao
+            while time.time() < deadline:
+                if not alive():
+                    return
                 try:
                     router.set_device(pid, device)
-                    self._log(f"  声卡路由成功 → {dev_name}")
-                    self._log(f"  路由进程：{audio.process_path(pid)}")
-                    return
                 except OSError as exc:
                     last = exc
                     time.sleep(0.5)
-            self._set_hint("声音路由失败，请手动设置")
+                    continue
+                self._log(f"  声卡路由成功 → {dev_name}")
+                self._log(f"  路由进程：{audio.process_path(pid)}")
+                return
+            if not alive():
+                return
             self._log(f"  声卡路由失败（{last}），请手动设置")
 
         threading.Thread(target=work, daemon=True).start()
@@ -987,7 +1007,8 @@ class MultiOpenApp:
             time.sleep(0.5)
             for inst in targets:
                 bypass.remove_game_mirror(inst["exe"], inst)   # 跨盘时影子目录在游戏目录旁
-            shutil.rmtree(BASE_DIR, ignore_errors=True)
+            if not bypass._force_rmtree(BASE_DIR):
+                self.root.after(0, lambda: self._log("  部分文件仍被占用，数据目录未删净，稍后可再清一次"))
             save_config([])                    # 重建空的数据目录和 instances.json
             save_audio_map(self.audio_map)     # 声卡设置保留
             self.settings["dark"] = self.dark

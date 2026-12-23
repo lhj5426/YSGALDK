@@ -304,6 +304,99 @@ def switch_system_default(device_id):
     return _default_subprocess(device_id)
 
 
+def find_session_device(pid, prefer=""):
+    """返回 pid 进程当前音频会话所在的输出设备 ID（该进程还没建会话时返回 ""）。
+
+    prefer 非空时：若该进程在 prefer 这块声卡上也有会话，优先返回 prefer。
+    用来验证「按应用路由」真的生效：Windows 对刚启动、还没建音频会话的进程调用
+    SetPersistedDefaultAudioEndpoint 可能返回成功但实际没落下去，必须等会话建出来
+    后再确认一次它到底挂在哪块声卡上。"""
+    if os.name != "nt" or not pid:
+        return ""
+    try:
+        from ctypes import (POINTER, WINFUNCTYPE, Structure, byref, c_int,
+                            c_long, c_uint32, c_void_p, c_wchar_p, wstring_at)
+        ole32 = ctypes.WinDLL("ole32")
+
+        class _G(Structure):
+            _fields_ = [("d1", c_uint32), ("d2", ctypes.c_ushort),
+                        ("d3", ctypes.c_ushort), ("d4", ctypes.c_ubyte * 8)]
+
+        def _g(t):
+            g = _G()
+            ole32.CLSIDFromString(t, byref(g))
+            return g
+
+        ole32.CLSIDFromString.argtypes = [c_wchar_p, POINTER(_G)]
+        ole32.CLSIDFromString.restype = c_long
+        ole32.CoCreateInstance.argtypes = [POINTER(_G), c_void_p, c_uint32,
+                                           POINTER(_G), POINTER(c_void_p)]
+        ole32.CoCreateInstance.restype = c_long
+        ole32.CoTaskMemFree.argtypes = [c_void_p]
+        ole32.CoInitializeEx(None, 2)
+
+        def _fn(p, idx, restype, *argtypes):
+            vt = ctypes.cast(p, POINTER(POINTER(c_void_p)))[0]
+            return WINFUNCTYPE(restype, c_void_p, *argtypes)(vt[idx])
+
+        penum = c_void_p()
+        if ole32.CoCreateInstance(
+                byref(_g("{BCDE0395-E52F-467C-8E3D-C4579291692E}")), None, 23,
+                byref(_g("{A95664D2-9614-4F35-A746-DE8DB63617E6}")),
+                byref(penum)) < 0:
+            return ""
+        coll = c_void_p()
+        if _fn(penum, 3, c_long, c_int, c_uint32, POINTER(c_void_p))(
+                penum, 0, 1, byref(coll)) < 0:
+            return ""
+        n = c_uint32()
+        if _fn(coll, 3, c_long, POINTER(c_uint32))(coll, byref(n)) < 0:
+            return ""
+        item = _fn(coll, 4, c_long, c_uint32, POINTER(c_void_p))
+        first = ""
+        for i in range(n.value):
+            dev = c_void_p()
+            if item(coll, i, byref(dev)) < 0:
+                continue
+            did = ""
+            ps = c_void_p()
+            if _fn(dev, 5, c_long, POINTER(c_void_p))(dev, byref(ps)) >= 0 and ps:
+                did = wstring_at(ps) or ""
+                ole32.CoTaskMemFree(ps)
+            mgr = c_void_p()
+            if _fn(dev, 3, c_long, POINTER(_G), c_uint32, c_void_p, POINTER(c_void_p))(
+                    dev, byref(_g("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")),
+                    23, None, byref(mgr)) < 0:
+                continue
+            se = c_void_p()
+            if _fn(mgr, 5, c_long, POINTER(c_void_p))(mgr, byref(se)) < 0:
+                continue
+            cnt = c_int()
+            if _fn(se, 3, c_long, POINTER(c_int))(se, byref(cnt)) < 0:
+                continue
+            se_item = _fn(se, 4, c_long, c_int, POINTER(c_void_p))
+            for j in range(cnt.value):
+                ctl = c_void_p()
+                if se_item(se, j, byref(ctl)) < 0:
+                    continue
+                vt = ctypes.cast(ctl, POINTER(POINTER(c_void_p)))[0]
+                qi = WINFUNCTYPE(c_long, c_void_p, POINTER(_G), POINTER(c_void_p))(vt[0])
+                ctl2 = c_void_p()
+                if qi(ctl, byref(_g("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")),
+                      byref(ctl2)) < 0:
+                    continue
+                p = c_uint32()
+                if _fn(ctl2, 14, c_long, POINTER(c_uint32))(ctl2, byref(p)) >= 0 \
+                        and p.value == pid:
+                    if prefer and did == prefer:
+                        return did
+                    if not first:
+                        first = did
+        return first
+    except Exception:
+        return ""
+
+
 def process_has_active_session(pid):
     """该 PID 是否已建立 Active 音频会话（说明音频引擎已初始化、锁定了默认设备）。
     纯 ctypes 查询，不加载第三方库；查询异常返回 False。"""

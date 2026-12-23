@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import time
@@ -686,6 +687,46 @@ def apply_file_patches(path, patches):
         return 0
 
 
+def _boot_has_single_instance(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return any(ln.strip().lower().startswith("single-instance")
+                       for ln in f)
+    except OSError:
+        return False
+
+
+def _strip_single_instance_config(path):
+    """Unity 2018.4 的 boot.config 只要存在 single-instance 键就强制单开
+    （空值也算），第二个实例启动即退出。影子副本里删掉该行。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+        keep = [ln for ln in lines
+                if not ln.strip().lower().startswith("single-instance")]
+        if len(keep) != len(lines):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.writelines(keep)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _ensure_boot_shadow(src, dst):
+    """保证影子里的 boot.config 是独立副本并去掉 single-instance 行。"""
+    if not _boot_has_single_instance(src):
+        return
+    try:
+        if os.path.exists(dst) and os.path.samefile(src, dst):
+            os.remove(dst)
+        if not os.path.exists(dst):
+            shutil.copy2(_long_path(src), _long_path(dst))
+        _strip_single_instance_config(dst)
+    except OSError:
+        pass
+
+
 def _mirror_ready_ok(mirror, exe, inst):
     """影子目录已建好且游戏主 exe 没变 → 直接复用，不再逐个文件重扫。"""
     launch = os.path.join(mirror, os.path.basename(exe))
@@ -734,6 +775,11 @@ def prepare_game_mirror(exe, inst, progress=None, patches=None):
     mirror = _mirror_path(exe, inst)
     launch_exe = os.path.join(mirror, os.path.basename(exe))
     if _mirror_ready_ok(mirror, exe, inst):
+        for root, dirs, files in os.walk(mirror):
+            if "boot.config" in files:
+                rel = os.path.relpath(root, mirror)
+                _ensure_boot_shadow(os.path.join(game_dir, rel, "boot.config"),
+                                    os.path.join(root, "boot.config"))
         apply_file_patches(launch_exe, patches or [])
         if progress:
             progress(1.0, "影子目录已就绪，直接复用", "复用")
@@ -754,14 +800,16 @@ def prepare_game_mirror(exe, inst, progress=None, patches=None):
                 # .ini 一律独立复制：多为用户配置/锁定状态，硬链接会多实例串配置
                 readonly = (ext != ".ini"
                             and (ext in _LINK_EXT or _in_readonly_dir(root, game_dir)))
+                is_boot = fn.lower() == "boot.config"
                 need_copy = is_exe or (
+                    is_boot and _boot_has_single_instance(src)) or (
                     not readonly and os.path.getsize(src) < _MIRROR_COPY_MAX)
-                items.append((src, os.path.join(dst_root, fn), need_copy))
+                items.append((src, os.path.join(dst_root, fn), need_copy, is_boot))
         total = len(items) or 1
         done = 0
         if progress:
             progress(0.0, "", "")
-        for src, dst, need_copy in items:
+        for src, dst, need_copy, is_boot in items:
             # 超长路径用 \\?\ 前缀，否则长资源名复制会 WinError 3 失败
             src_l, dst_l = _long_path(src), _long_path(dst)
             os.makedirs(os.path.dirname(dst_l), exist_ok=True)
@@ -773,6 +821,8 @@ def prepare_game_mirror(exe, inst, progress=None, patches=None):
                 if not os.path.exists(dst_l):
                     shutil.copy2(src_l, dst_l)
                     action = "复制"
+                if is_boot:
+                    _strip_single_instance_config(dst_l)
             else:
                 # 已存在但不是硬链接（旧版独立拷贝留下的）→ 删掉换成硬链接
                 if os.path.exists(dst_l) and not os.path.samefile(src_l, dst_l):
@@ -805,19 +855,45 @@ def prepare_game_mirror(exe, inst, progress=None, patches=None):
         return exe
 
 
+def _force_rmtree(path, tries=8):
+    r"""彻底删除目录：超长路径加 \\?\ 前缀、去掉只读属性、被刚退出的进程短暂占用时重试。
+    返回 True 表示目录已不存在。"""
+    if not os.path.isdir(_long_path(path)):
+        return True
+
+    def _onerr(func, p, exc):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    for _ in range(tries):
+        try:
+            shutil.rmtree(_long_path(path), onerror=_onerr)
+        except OSError:
+            pass
+        if not os.path.isdir(_long_path(path)):
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def remove_game_mirror(exe, inst):
     """删掉实例的影子目录（硬链接只删链接，原游戏文件不受影响）。"""
     tag = inst.get("tag") or inst["id"]
     for path in (os.path.join(instance_dir(inst), "game"),
                  os.path.join(os.path.dirname(exe), MIRROR_DIR_NAME, tag)):
         if os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
+            _force_rmtree(path)
     outer = os.path.join(os.path.dirname(exe), MIRROR_DIR_NAME)
-    try:
-        if os.path.isdir(outer) and not os.listdir(outer):
-            os.rmdir(outer)
-    except OSError:
-        pass
+    for _ in range(3):
+        try:
+            if os.path.isdir(outer) and not os.listdir(outer):
+                os.rmdir(outer)
+            break
+        except OSError:
+            time.sleep(0.3)
 
 
 
