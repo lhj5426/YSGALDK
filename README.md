@@ -1,6 +1,7 @@
 # 淫书馆录制多开启动游戏并自动路由到指定声卡
 
-<img width="1061" height="649" alt="image" src="https://github.com/user-attachments/assets/08a6f33f-ca72-4096-8977-7e2901523136" />
+<img width="1056" height="625" alt="image" src="https://github.com/user-attachments/assets/ee1bd4a2-0a6b-4571-bfb8-2226517eefe1" />
+
 
 市面上的多开工具很多很多 比如 Sandboxie 但是没有一款是可以在多开后可以路由程序到指定声卡的
 
