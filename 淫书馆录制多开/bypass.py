@@ -221,7 +221,8 @@ def find_mutex_patches(path):
         return []
     mutex_vas = {va for name, va in imports.items()
                  if name in ("CreateMutexA", "CreateMutexW",
-                             "CreateMutexExA", "CreateMutexExW")}
+                             "CreateMutexExA", "CreateMutexExW",
+                             "CreateSemaphoreA", "CreateSemaphoreW")}
     open_vas = {va for name, va in imports.items()
                 if name in ("OpenMutexA", "OpenMutexW")}
     fw_vas = {va for name, va in imports.items()
@@ -294,6 +295,10 @@ def find_mutex_patches(path):
                             patch = b"\xe9" + struct.pack("<i", rel + 1) + b"\x90"
                         elif win[jc:jc + 2] == b"\x0f\x84":    # je 已存在退出分支 → 抹掉
                             patch = b"\x90" * 6
+                        elif win[jc] == 0x75:                  # 短 jne → 短 jmp（位移不变）
+                            patch = b"\xeb" + win[jc + 1:jc + 2]
+                        elif win[jc] == 0x74:                  # 短 je → 抹掉
+                            patch = b"\x90\x90"
                         else:
                             break
                         if (rva, patch) not in patches:

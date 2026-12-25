@@ -65,6 +65,11 @@ class MultiOpenApp:
         self.dark = bool(self.settings.get("dark", True))
         self.default_jump = bool(self.settings.get("default_jump", False))  # 启动前临时切系统默认声卡
         self.default_hook = bool(self.settings.get("default_hook", False))  # 启动前 HOOK 进程默认声卡
+        try:
+            self.route_delay = int(self.settings.get("route_delay", 30))
+        except Exception:
+            self.route_delay = 30
+        self.route_delay = max(0, min(300, self.route_delay))  # 启动后等多少秒再切声卡
         self._default_jump_lock = threading.Lock()  # 保证「切默认→启动→还原」成对串行
         self._build_ui()
         self._refresh_tree()
@@ -777,13 +782,17 @@ class MultiOpenApp:
                 cur = self.procs.get(inst["id"])
                 return cur is not None and cur.pid == pid and cur.poll() is None
 
-            # 启动后固定等 5 秒再切（这时游戏通常还没出声），日志读秒
-            self._log("  启动后等待 5 秒再切换声卡")
-            for i in range(5, 0, -1):
-                self._log(f"  {i} 秒")
-                time.sleep(1.0)
-                if not alive():
-                    return
+            # 启动后固定等 self.route_delay 秒再切（这时游戏通常还没出声），日志读秒
+            deng_dai_miao = self.route_delay
+            if deng_dai_miao <= 0:
+                self._log("  启动后立即切换声卡")
+            else:
+                self._log(f"  启动后等待 {deng_dai_miao} 秒再切换声卡")
+                for i in range(deng_dai_miao, 0, -1):
+                    self._log(f"  {i} 秒")
+                    time.sleep(1.0)
+                    if not alive():
+                        return
             self._log(f"  准备切换声卡 → {dev_name}")
             # 游戏音频还没初始化时系统会返回 E_INVALIDARG（无害），重试到成功为止；
             # 成功一次立即结束，绝不在会话已建立后反复切。
@@ -829,18 +838,21 @@ class MultiOpenApp:
                 return
 
     def audio_settings(self):
-        dialog = AudioMapDialog(self.root, self.audio_map, self.default_jump, self.default_hook)
+        dialog = AudioMapDialog(self.root, self.audio_map, self.default_jump,
+                                self.default_hook, self.route_delay)
         self.root.wait_window(dialog.top)
-        if dialog.result is None:
+        if not getattr(dialog, "confirmed", False):
             return
-        self.audio_map = dialog.result
+        self.audio_map = dialog.result or {}
         save_audio_map(self.audio_map)
         self.default_jump = bool(dialog.jump_var.get())
         self.settings["default_jump"] = self.default_jump
         self.default_hook = bool(dialog.hook_var.get())
         self.settings["default_hook"] = self.default_hook
+        self.route_delay = int(dialog.delay_result)
+        self.settings["route_delay"] = self.route_delay
         save_settings(self.settings)
-        self.status.set("声卡设置已保存")
+        self.status.set(f"声卡设置已保存（启动后等待 {self.route_delay} 秒）")
 
     def _tag_window_async(self, name, pid):
         """启动后把该实例窗口标题改成 [实例名] 开头，方便分清哪个窗口是谁。"""
@@ -994,7 +1006,11 @@ class MultiOpenApp:
             return
         self._log(f"清空全部（{len(self.instances)} 个实例 + 数据目录）")
         targets = list(self.instances)
+        had_running = False
         for inst in targets:
+            p = self.procs.get(inst["id"])
+            if p is not None and p.poll() is None:
+                had_running = True
             self._stop(inst)
         # 列表先在界面上清掉；删几千个硬链接文件放后台，避免卡死界面
         self.instances = []
@@ -1004,7 +1020,11 @@ class MultiOpenApp:
         self._set_hint("正在清空数据目录…")
 
         def work():
-            time.sleep(0.5)
+            if had_running:
+                # 刚关掉的游戏进程可能还短暂占着文件，等 5 秒再删，避免清空不干净
+                time.sleep(5.0)
+            else:
+                time.sleep(0.5)
             for inst in targets:
                 bypass.remove_game_mirror(inst["exe"], inst)   # 跨盘时影子目录在游戏目录旁
             if not bypass._force_rmtree(BASE_DIR):
@@ -1183,8 +1203,12 @@ class InstanceDialog:
 class AudioMapDialog:
     """设置 0001~0004 实例启动时自动走哪块输出声卡。"""
 
-    def __init__(self, parent, mapping, default_jump=False, default_hook=False):
+    def __init__(self, parent, mapping, default_jump=False, default_hook=False,
+                 route_delay=30):
         self.result = None
+        self.confirmed = False
+        self._init_delay = max(0, min(300, int(route_delay)))
+        self.delay_result = self._init_delay
         self.top = tk.Toplevel(parent)
         self.top.title("声卡设置")
         self.top.resizable(False, False)
@@ -1221,20 +1245,22 @@ class AudioMapDialog:
             body, text="启动前 HOOK 指定声卡", variable=self.hook_var).grid(
             row=len(AUDIO_SLOTS) + 2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
+        self.delay_var = tk.StringVar(value=str(self._init_delay))
+        ttk.Label(body, text="启动后等待切换声卡（秒）").grid(
+            row=len(AUDIO_SLOTS) + 3, column=0, sticky="w", pady=(10, 0))
+        ttk.Spinbox(body, from_=0, to=300, increment=1, width=8,
+                    textvariable=self.delay_var).grid(
+            row=len(AUDIO_SLOTS) + 3, column=1, sticky="w", pady=(10, 0))
+
         ttk.Label(
             body, foreground=C["sub"],
-            text="实例名以 0001~0004 开头的，启动后自动把该窗口的输出切到所选声卡；\n"
-                 "对之后启动的实例生效。\n"
-                 "勾选「设置默认声卡跳转」：启动瞬间临时把系统默认声卡切到所选声卡，\n"
-                 "游戏起来后再还原原默认，专治锁启动默认声卡的程序。\n"
-                 "勾选「启动前 HOOK 指定声卡」：启动前用 Frida 在游戏进程内挂钩\n"
-                 "MMDevice 设备选择（默认设备 / 按 ID 取设备 / 枚举列表选设备），不管游戏\n"
-                 "怎么挑声卡最终都落到所选声卡，系统默认完全不动（需装 frida；FMOD/Unity/\n"
-                 "XAudio2 等通用）。").grid(
-            row=len(AUDIO_SLOTS) + 3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            text="启动后等待切换声卡：游戏启动后等多少秒再切声卡，电脑慢/游戏加载慢就调大\n"
+                 "设置默认声卡跳转：启动瞬间临时把系统默认声卡切到所选声卡，解决游戏启动锁声卡的问题\n"
+                 "启动前 HOOK 指定声卡：启动前先 HOOK 声卡另一种方法解决游戏启动锁声卡的问题").grid(
+            row=len(AUDIO_SLOTS) + 4, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         foot = ttk.Frame(body)
-        foot.grid(row=len(AUDIO_SLOTS) + 4, column=0, columnspan=2,
+        foot.grid(row=len(AUDIO_SLOTS) + 5, column=0, columnspan=2,
                   sticky="e", pady=(14, 0))
         ttk.Button(foot, text="确定", command=self._ok).pack(side="right", padx=4)
         ttk.Button(foot, text="取消", command=self.top.destroy).pack(side="right")
@@ -1257,6 +1283,13 @@ class AudioMapDialog:
                     result[slot] = {"device": dev_id, "name": name}
                     break
         self.result = result
+        # 销毁窗口前把等待秒数读出来，别等销毁后再读 StringVar（可能取不到值）
+        try:
+            val = int(str(self.delay_var.get()).strip())
+        except Exception:
+            val = self._init_delay
+        self.delay_result = max(0, min(300, val))
+        self.confirmed = True
         self.top.destroy()
 
 
