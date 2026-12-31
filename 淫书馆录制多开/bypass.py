@@ -573,13 +573,10 @@ MIRROR_DIR_NAME = "多开临时"
 
 
 def _mirror_path(exe, inst):
-    """实例影子目录位置：和游戏同盘就放数据目录里；跨盘就放游戏目录旁边
-    （硬链接只能同盘；junction/软链接会被 Windows 解析回真实路径，起不到隔离作用）。"""
-    game_dir = os.path.dirname(exe)
-    base = instance_dir(inst)
-    if os.path.splitdrive(game_dir)[0].lower() == os.path.splitdrive(base)[0].lower():
-        return os.path.join(base, "game")
-    return os.path.join(game_dir, MIRROR_DIR_NAME, inst.get("tag") or inst["id"])
+    """实例影子目录统一放游戏目录下 多开临时 里的 tag 子目录（AAA/BBB/CCC/DDD）。
+    镜像和原游戏必然同盘，硬链接一定可用；路径短、直观，不再用 数据/instances 里的长 id。"""
+    return os.path.join(os.path.dirname(exe), MIRROR_DIR_NAME,
+                        inst.get("tag") or inst["id"])
 
 
 # 运行时会被改写的配置/存档/锁文件通常很小（几 KB ~ 几百 KB），资源包则几百 MB。

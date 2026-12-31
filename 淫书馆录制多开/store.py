@@ -51,7 +51,19 @@ def slugify(name):
 
 
 def instance_dir(inst):
-    return os.path.join(BASE_DIR, "instances", inst["id"])
+    """实例隔离目录用短名字：id 前 8 位。旧版 32 位长 id 目录存在就改名迁过来，
+    改名失败（被占用）暂时沿用旧目录。"""
+    iid = str(inst.get("id") or "")
+    short = iid[:8] or iid
+    root = os.path.join(BASE_DIR, "instances")
+    new = os.path.join(root, short)
+    old = os.path.join(root, iid)
+    if iid != short and not os.path.isdir(new) and os.path.isdir(old):
+        try:
+            os.rename(old, new)
+        except OSError:
+            return old
+    return new
 
 
 def load_audio_map():
