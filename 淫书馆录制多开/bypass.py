@@ -1,6 +1,7 @@
 """bypass.py — 单开限制绕过、影子目录、带补丁启动、窗口识别/激活、启动环境。"""
 import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -983,4 +984,84 @@ def build_cmd(inst):
     for quoted, plain in split_args(inst.get("args", "")):
         argv.append(quoted if quoted else plain)
     return argv
+
+
+# ---------------------------------------------------------------- Electron 多开隔离
+def _read_asar_app_name(game_dir):
+    """从 Electron 的 resources/app.asar 里读 package.json 的 name（决定真实 userData 目录名）。"""
+    asar = os.path.join(game_dir, "resources", "app.asar")
+    if not os.path.isfile(asar):
+        return ""
+    try:
+        with open(asar, "rb") as f:
+            raw = f.read(16)
+            if len(raw) < 16:
+                return ""
+            _a, _b, json_size, _d = struct.unpack("<IIII", raw)
+            f.seek(16)
+            txt = f.read(json_size).decode("utf-8", "ignore")
+            hdr, _ = json.JSONDecoder().raw_decode(txt)
+            meta = hdr.get("files", {}).get("package.json") or {}
+            if "files" in meta or not meta.get("size"):
+                return ""
+            f.seek(8 + 4 + json_size + int(meta["offset"]))
+            pkg = json.loads(f.read(int(meta["size"])).decode("utf-8", "ignore"))
+            return str(pkg.get("productName") or pkg.get("name") or "")
+    except Exception:
+        return ""
+
+
+_ELECTRON_SKIP_DIRS = {"cache", "gpucache", "code cache", "shadercache",
+                       "grshadercache", "dawncache", "dawngraphitecache",
+                       "dawnwebgpucache", "crashpad", "logs"}
+
+
+def _seed_electron_userdata(real, dst):
+    """把真实 userData 里的存档/配置补进实例目录（不覆盖实例已有进度、不拷缓存与锁文件）。"""
+    if not os.path.isdir(real):
+        return
+    for root, dirs, files in os.walk(real):
+        dirs[:] = [d for d in dirs if d.lower() not in _ELECTRON_SKIP_DIRS]
+        rel = os.path.relpath(root, real)
+        droot = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(droot, exist_ok=True)
+        for fn in files:
+            if fn.lower().startswith("singleton"):
+                continue
+            sp = os.path.join(root, fn)
+            dp = os.path.join(droot, fn)
+            if os.path.exists(dp):
+                continue
+            try:
+                shutil.copy2(sp, dp)
+            except OSError:
+                pass
+
+
+def electron_isolate_args(exe, inst):
+    """Electron 游戏多开：Chromium 的 userData 用系统真实 %APPDATA% 拼出来，APPDATA
+    环境变量重定向对它无效，多实例共用同一 userData 会被 app.requestSingleInstanceLock()
+    判成单开（第二个直接退出）。给每个实例指定独立的 --user-data-dir，并把真实 userData
+    里的存档一次性补进去继承存档。非 Electron 游戏返回空列表，不影响其他游戏。"""
+    game_dir = os.path.dirname(exe)
+    has_asar = os.path.isfile(os.path.join(game_dir, "resources", "app.asar"))
+    has_app = os.path.isdir(os.path.join(game_dir, "resources", "app"))
+    if not (has_asar or has_app):
+        return []
+    ud = os.path.join(instance_dir(inst), "userdata")
+    os.makedirs(ud, exist_ok=True)
+    appdata = os.environ.get("APPDATA", "")
+    cands = []
+    name = _read_asar_app_name(game_dir)
+    if name:
+        cands.append(name)
+    base = os.path.splitext(os.path.basename(exe))[0]
+    if base:
+        cands.append(base)
+    for cand in cands:
+        real = os.path.join(appdata, cand) if appdata else ""
+        if real and os.path.isdir(real):
+            _seed_electron_userdata(real, ud)
+            break
+    return [f"--user-data-dir={ud}"]
 

@@ -591,6 +591,10 @@ class MultiOpenApp:
                 if bypass.LAST_MIRROR_ERROR:
                     self._log(f"  建影子失败，回退原 exe：{bypass.LAST_MIRROR_ERROR}")
                 argv[0] = launch_exe
+                el_args = bypass.electron_isolate_args(exe, inst)
+                if el_args:
+                    argv.extend(el_args)
+                    self._log(f"  Electron 独立用户数据：{el_args[0]}")
                 cwd = (instance_dir(inst) if inst.get("cwd_instance")
                        else os.path.dirname(launch_exe) or ".")
                 self._log("  隔离运行环境，导入存档")
@@ -796,11 +800,40 @@ class MultiOpenApp:
             self._log(f"  准备切换声卡 → {dev_name}")
             # 游戏音频还没初始化时系统会返回 E_INVALIDARG（无害），重试到成功为止；
             # 成功一次立即结束，绝不在会话已建立后反复切。
+            # Electron/Chromium 类多进程程序（子进程 exe 与主进程同一个 Game.exe）实际发声在
+            # --type=utility audio.mojom.AudioService 子进程上，主进程根本没有音频会话，只给主
+            # PID 设声卡不会生效：这类程序等有音频会话的子进程出现后对它设置。
             last = None
             deadline = time.time() + zui_chang_deng_dai_miao
+            sub_done = set()
+            main_path = (audio.process_path(pid) or "").lower()
             while time.time() < deadline:
                 if not alive():
                     return
+                subs = audio.descendant_pids(pid)
+                same_exe_subs = [
+                    sp for sp in subs
+                    if main_path
+                    and (audio.process_path(sp) or "").lower() == main_path]
+                if same_exe_subs:
+                    active_subs = [
+                        sp for sp in same_exe_subs
+                        if sp not in sub_done
+                        and audio.process_has_active_session(sp)]
+                    for sp in active_subs:
+                        try:
+                            router.set_device(sp, device)
+                            sub_done.add(sp)
+                            last = None
+                        except OSError as exc:
+                            last = exc
+                    if sub_done:
+                        ok_pid = sorted(sub_done)[0]
+                        self._log(f"  声卡路由成功 → {dev_name}")
+                        self._log(f"  路由进程：{audio.process_path(ok_pid)}")
+                        return
+                    time.sleep(0.5)
+                    continue
                 try:
                     router.set_device(pid, device)
                 except OSError as exc:

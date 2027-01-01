@@ -481,3 +481,57 @@ def process_has_active_session(pid):
         return False
 
 
+
+
+def descendant_pids(root_pid):
+    """返回 root_pid 的全部子孙进程 PID。
+
+    Electron/Chromium 这类多进程程序把音频放在 --type=utility audio.mojom.AudioService
+    子进程里，主进程本身没有音频会话；只对主 PID 设置声卡不会生效。"""
+    if os.name != "nt" or not root_pid:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PE32W(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD),
+                        ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_void_p),
+                        ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", wintypes.WCHAR * 260)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PE32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PE32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        snap = k32.CreateToolhelp32Snapshot(2, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return []
+        parent = {}
+        entry = _PE32W()
+        entry.dwSize = ctypes.sizeof(_PE32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            parent[entry.th32ProcessID] = entry.th32ParentProcessID
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        k32.CloseHandle(snap)
+        found, frontier = set(), [root_pid]
+        while frontier:
+            cur = frontier.pop()
+            for p, pp in parent.items():
+                if pp == cur and p != root_pid and p not in found:
+                    found.add(p)
+                    frontier.append(p)
+        return sorted(found)
+    except Exception:
+        return []
